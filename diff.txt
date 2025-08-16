@@ -1,0 +1,2504 @@
+diff --git a/:q b/:q
+new file mode 100644
+index 0000000..a7cc61f
+--- /dev/null
++++ b/:q
+@@ -0,0 +1,105 @@
++#include "types.h"
++#include "x86.h"
++
++void*
++memset(void *dst, int c, uint n)
++{
++  if ((int)dst%4 == 0 && n%4 == 0){
++    c &= 0xFF;
++    stosl(dst, (c<<24)|(c<<16)|(c<<8)|c, n/4);
++  } else
++    stosb(dst, c, n);
++  return dst;
++}
++
++int
++memcmp(const void *v1, const void *v2, uint n)
++{
++  const uchar *s1, *s2;
++
++  s1 = v1;
++  s2 = v2;
++  while(n-- > 0){
++    if(*s1 != *s2)
++      return *s1 - *s2;
++    s1++, s2++;
++  }
++
++  return 0;
++}
++
++void*
++memmove(void *dst, const void *src, uint n)
++{
++  const char *s;
++  char *d;
++
++  s = src;
++  d = dst;
++  if(s < d && s + n > d){
++    s += n;
++    d += n;
++    while(n-- > 0)
++      *--d = *--s;
++  } else
++    while(n-- > 0)
++      *d++ = *s++;
++
++  return dst;
++}
++
++// memcpy exists to placate GCC.  Use memmove.
++void*
++memcpy(void *dst, const void *src, uint n)
++{
++  return memmove(dst, src, n);
++}
++
++int
++strncmp(const char *p, const char *q, uint n)
++{
++  while(n > 0 && *p && *p == *q)
++    n--, p++, q++;
++  if(n == 0)
++    return 0;
++  return (uchar)*p - (uchar)*q;
++}
++
++char*
++strncpy(char *s, const char *t, int n)
++{
++  char *os;
++
++  os = s;
++  while(n-- > 0 && (*s++ = *t++) != 0)
++    ;
++  while(n-- > 0)
++    *s++ = 0;
++  return os;
++}
++
++// Like strncpy but guaranteed to NUL-terminate.
++char*
++safestrcpy(char *s, const char *t, int n)
++{
++  char *os;
++
++  os = s;
++  if(n <= 0)
++    return os;
++  while(--n > 0 && (*s++ = *t++) != 0)
++    ;
++  *s = 0;
++  return os;
++}
++
++int
++strlen(const char *s)
++{
++  int n;
++
++  for(n = 0; s[n]; n++)
++    ;
++  return n;
++}
++
+diff --git a/Makefile b/Makefile
+index 09d790c..2922d0a 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,4 +1,6 @@
+ OBJS = \
++        ext2fs.o\
++        vfs.o\
+ 	bio.o\
+ 	console.o\
+ 	exec.o\
+@@ -14,9 +16,9 @@ OBJS = \
+ 	mp.o\
+ 	picirq.o\
+ 	pipe.o\
+-	proc.o\
+ 	sleeplock.o\
+-	spinlock.o\
++        spinlock.o\
++	proc.o\
+ 	string.o\
+ 	swtch.o\
+ 	syscall.o\
+@@ -32,8 +34,7 @@ OBJS = \
+ # TOOLPREFIX = i386-jos-elf
+ 
+ # Using native tools (e.g., on X86 Linux)
+-#TOOLPREFIX = 
+-
++#TOOLPREFIX =
+ # Try to infer the correct TOOLPREFIX if not set
+ ifndef TOOLPREFIX
+ TOOLPREFIX := $(shell if i386-jos-elf-objdump -i 2>&1 | grep '^elf32-i386$$' >/dev/null 2>&1; \
+@@ -187,7 +188,7 @@ fs.img: mkfs README $(UPROGS)
+ 
+ -include *.d
+ 
+-clean: 
++clean:
+ 	rm -f *.tex *.dvi *.idx *.aux *.log *.ind *.ilg \
+ 	*.o *.d *.asm *.sym vectors.S bootblock entryother \
+ 	initcode initcode.out kernel xv6.img fs.img kernelmemfs \
+@@ -219,15 +220,12 @@ QEMUGDB = $(shell if $(QEMU) -help | grep -q '^-gdb'; \
+ ifndef CPUS
+ CPUS := 2
+ endif
+-QEMUOPTS = -drive file=fs.img,index=1,media=disk,format=raw -drive file=xv6.img,index=0,media=disk,format=raw -smp $(CPUS) -m 512 $(QEMUEXTRA)
++QEMUOPTS = -drive file=fs.img,index=1,media=disk,format=raw -drive file=xv6.img,index=0,media=disk,format=raw -drive file=ext2.img,index=2,media=disk,format=raw -smp $(CPUS) -m 512 $(QEMUEXTRA)
+ 
+-qemu: fs.img xv6.img
++qemu: fs.img xv6.img ext2.img
+ 	$(QEMU) -serial mon:stdio $(QEMUOPTS)
+ 
+ qemu-memfs: xv6memfs.img
+-	$(QEMU) -drive file=xv6memfs.img,index=0,media=disk,format=raw -smp $(CPUS) -m 256
+-
+-qemu-nox: fs.img xv6.img
+ 	$(QEMU) -nographic $(QEMUOPTS)
+ 
+ .gdbinit: .gdbinit.tmpl
+diff --git a/console.c b/console.c
+index a280d2b..e6c126b 100644
+--- a/console.c
++++ b/console.c
+@@ -14,6 +14,7 @@
+ #include "mmu.h"
+ #include "proc.h"
+ #include "x86.h"
++#include "defs1.h"
+ 
+ static void consputc(int);
+ 
+@@ -238,17 +239,17 @@ consoleread(struct inode *ip, char *dst, int n)
+   uint target;
+   int c;
+ 
+-  iunlock(ip);
++  ip->iops->iunlock(ip);
+   target = n;
+   acquire(&cons.lock);
+   while(n > 0){
+     while(input.r == input.w){
+       if(myproc()->killed){
+         release(&cons.lock);
+-        ilock(ip);
++        ip->iops->ilock(ip);
+         return -1;
+       }
+-      sleep(&input.r, &cons.lock);
++      xv6_sleep(&input.r, &cons.lock);
+     }
+     c = input.buf[input.r++ % INPUT_BUF];
+     if(c == C('D')){  // EOF
+@@ -265,7 +266,7 @@ consoleread(struct inode *ip, char *dst, int n)
+       break;
+   }
+   release(&cons.lock);
+-  ilock(ip);
++  ip->iops->ilock(ip);
+ 
+   return target - n;
+ }
+@@ -275,12 +276,12 @@ consolewrite(struct inode *ip, char *buf, int n)
+ {
+   int i;
+ 
+-  iunlock(ip);
++  ip->iops->iunlock(ip);
+   acquire(&cons.lock);
+   for(i = 0; i < n; i++)
+     consputc(buf[i] & 0xff);
+   release(&cons.lock);
+-  ilock(ip);
++  ip->iops->ilock(ip);
+ 
+   return n;
+ }
+diff --git a/defs.h b/defs.h
+index 82fb982..5fa1516 100644
+--- a/defs.h
++++ b/defs.h
+@@ -2,6 +2,7 @@ struct buf;
+ struct context;
+ struct file;
+ struct inode;
++struct inode_operations;
+ struct pipe;
+ struct proc;
+ struct rtcdate;
+@@ -38,7 +39,7 @@ int             filewrite(struct file*, char*, int n);
+ void            readsb(int dev, struct superblock *sb);
+ int             dirlink(struct inode*, char*, uint);
+ struct inode*   dirlookup(struct inode*, char*, uint*);
+-struct inode*   ialloc(uint, short);
++struct inode*   xv6_ialloc(uint, short);
+ struct inode*   idup(struct inode*);
+ void            iinit(int dev);
+ void            ilock(struct inode*);
+@@ -52,10 +53,14 @@ struct inode*   nameiparent(char*, char*);
+ int             readi(struct inode*, char*, uint, uint);
+ void            stati(struct inode*, struct stat*);
+ int             writei(struct inode*, char*, uint, uint);
++uint		bmap(struct inode *ip, uint bn);
++int		isdirempty(struct inode *dp);
++
++
+ 
+ // ide.c
+ void            ideinit(void);
+-void            ideintr(void);
++void            ideintr(int flag);
+ void            iderw(struct buf*);
+ 
+ // ioapic.c
+@@ -104,7 +109,7 @@ int             pipewrite(struct pipe*, char*, int);
+ //PAGEBREAK: 16
+ // proc.c
+ int             cpuid(void);
+-void            exit(void);
++void            xv6_exit(void);
+ int             fork(void);
+ int             growproc(int);
+ int             kill(int);
+@@ -115,7 +120,7 @@ void            procdump(void);
+ void            scheduler(void) __attribute__((noreturn));
+ void            sched(void);
+ void            setproc(struct proc*);
+-void            sleep(void*, struct spinlock*);
++void            xv6_sleep(void*, struct spinlock*);
+ void            userinit(void);
+ int             wait(void);
+ void            wakeup(void*);
+@@ -140,21 +145,21 @@ int             holdingsleep(struct sleeplock*);
+ void            initsleeplock(struct sleeplock*, char*);
+ 
+ // string.c
+-int             memcmp(const void*, const void*, uint);
++/*int             memcmp(const void*, const void*, uint);
+ void*           memmove(void*, const void*, uint);
+ void*           memset(void*, int, uint);
+ char*           safestrcpy(char*, const char*, int);
+ int             strlen(const char*);
+ int             strncmp(const char*, const char*, uint);
+ char*           strncpy(char*, const char*, int);
+-
++*/
+ // syscall.c
+ int             argint(int, int*);
+ int             argptr(int, char**, int);
+ int             argstr(int, char**);
+ int             fetchint(uint, int*);
+ int             fetchstr(uint, char**);
+-void            syscall(void);
++void            xv6_syscall(void);
+ 
+ // timer.c
+ void            timerinit(void);
+@@ -187,4 +192,4 @@ int             copyout(pde_t*, uint, void*, uint);
+ void            clearpteu(pde_t *pgdir, char *uva);
+ 
+ // number of elements in fixed-size array
+-#define NELEM(x) (sizeof(x)/sizeof((x)[0]))
++#define NELEM(x) (sizeof(x)/sizeof((x)[0]))
+\ No newline at end of file
+diff --git a/defs1.h b/defs1.h
+new file mode 100644
+index 0000000..6fc27d0
+--- /dev/null
++++ b/defs1.h
+@@ -0,0 +1,9 @@
++int             memcmp(const void*, const void*, uint);
++void*           memmove(void*, const void*, uint);
++void*           memset(void*, int, uint);
++char*           safestrcpy(char*, const char*, int);
++int             strlen(const char*);
++int             strncmp(const char*, const char*, uint);
++char*           strncpy(char*, const char*, int);
++void		bzero(int dev, int bno);
++
+diff --git a/exec.c b/exec.c
+index b40134f..6597232 100644
+--- a/exec.c
++++ b/exec.c
+@@ -6,6 +6,7 @@
+ #include "defs.h"
+ #include "x86.h"
+ #include "elf.h"
++#include "defs1.h"
+ 
+ int
+ exec(char *path, char **argv)
+@@ -22,14 +23,14 @@ exec(char *path, char **argv)
+   begin_op();
+ 
+   if((ip = namei(path)) == 0){
+-    end_op();
++    end_op(); 
+     cprintf("exec: fail\n");
+     return -1;
+   }
+   ilock(ip);
+   pgdir = 0;
+ 
+-  // Check ELF header
++	  // Check ELF header
+   if(readi(ip, (char*)&elf, 0, sizeof(elf)) != sizeof(elf))
+     goto bad;
+   if(elf.magic != ELF_MAGIC)
+diff --git a/ext2fs b/ext2fs
+new file mode 100755
+index 0000000..c905c9e
+Binary files /dev/null and b/ext2fs differ
+diff --git a/ext2fs.c b/ext2fs.c
+new file mode 100644
+index 0000000..44d35e8
+--- /dev/null
++++ b/ext2fs.c
+@@ -0,0 +1,463 @@
++#include "types.h"
++#include "defs.h"
++#include "param.h"
++#include "stat.h"
++#include "mmu.h"
++#include "spinlock.h"
++#include "sleeplock.h"
++#include "proc.h"
++#include "fs.h"
++#include "buf.h"
++#include "file.h"
++#include "defs1.h"
++#include "ext2fs.h"
++
++#define min(a, b) ((a) < (b) ? (a) : (b))
++static void ext2_itrunc(struct ext2_inode *ip);
++struct ext2_super_block ext2_sb;
++struct ext2_group_desc gd[32];
++struct sleeplock lk;
++
++struct {
++  struct spinlock lock;
++  struct ext2_inode inode[5112];
++} ext2_icache;
++
++int
++no_groups()
++{
++  int no_grp , nblocks;
++  nblocks = ext2_sb.s_blocks_count;
++  if (nblocks % ext2_sb.s_blocks_per_group == 0) {
++    no_grp = ext2_sb.s_blocks_count / ext2_sb.s_blocks_per_group;
++  } else {
++    no_grp = (ext2_sb.s_blocks_count / ext2_sb.s_blocks_per_group) + 1;
++  }
++  return no_grp;
++}
++
++//Allocate disk block
++int
++ext2_balloc(int blck)
++{
++  int grp ;//ind = 0;
++  struct buf *bp;
++  bp = 0;
++
++  grp = 0;
++  for(grp = 0; grp < no_groups(); grp += 1){
++    int grp_blk = 1024 + (1024 << ext2_sb.s_log_block_size) +32*grp ;
++    grp_blk/=1024;
++    // cprintf("\n\n\n%d\n\n\n",grp);
++    // cprintf("\n\nvai = %d \n\n",gd[grp].bg_block_bitmap);
++    bp = bread(blck, gd[grp].bg_block_bitmap);
++    for (uint i = 0; i < BSIZE ; i++) {
++      int m = 1<< (i %8);
++      if((bp->data[i/8] & m) == 0){
++	      bp->data[i/8] |= m ;
++	      log_write(bp);
++	      brelse(bp);
++	      bzero(2,gd[grp].bg_block_bitmap + i);
++        return gd[grp].bg_block_bitmap + i;
++	    }
++    }
++  }
++  panic("balloc: out of blocks");
++}
++
++// Free disk block
++void
++ext2_bfree(int dev, uint b)
++{
++  struct buf *bp;
++  int m , block, no;
++  block = b/ext2_sb.s_blocks_per_group;
++  bp = bread(dev,gd[block].bg_block_bitmap);
++  no = b % ext2_sb.s_blocks_per_group;
++  m = 1 << (no % 8);
++  if((bp->data[no/8] & m) == 0)
++    panic("freeing free block");
++  bp->data[no/8] &= ~m;
++  log_write(bp);
++  brelse(bp);
++}
++
++void
++ext2_readsb(int dev, struct ext2_super_block *sb)
++{
++	struct buf *bp;
++	bp = bread(2, 1);
++	memmove(sb, bp->data, sizeof(*sb));
++	brelse(bp);
++  bp = bread(2, 2);
++  memmove(&gd, bp->data, BSIZE);
++  brelse(bp);
++}
++
++// Inode
++
++// Allocate an inode on device dev
++void
++ext2_iinit(int dev)
++{
++  initlock(&ext2_icache.lock, "ext2_icache");
++   int i = 0;
++   for(i = 0; i < 5112; i++) {
++     initsleeplock(&ext2_icache.inode[i].lock, "ext2_inode");
++   }
++
++	ext2_readsb(2,&ext2_sb);
++	cprintf("ext2.img\nsb: size %d nblocks %d ninodes %d ngroups %d\n",(1024<<ext2_sb.s_log_block_size) , ext2_sb.s_blocks_count , ext2_sb.s_inodes_count , no_groups());
++}
++
++struct ext2_inode*
++ext2_ialloc(uint dev, short type)
++{
++  int grp ,t_no , t_index ;//,i_no;//ind = 0;
++  struct buf *bp;
++  struct ext2_inode ip[8];
++  bp = 0;
++  grp = 0;
++  for(grp = 0; grp < no_groups(); grp += 1){
++    int grp_blk = 1024 + (1024 << ext2_sb.s_log_block_size) +sizeof(struct ext2_group_desc)*grp ;
++    grp_blk/=1024;
++    bp = bread(2, gd[grp].bg_inode_bitmap);
++	  for (uint i = 0; i < ext2_sb.s_inodes_per_group ; i++) {
++      int m = 1<< (i %8);
++	 if((bp->data[i/8] & m) == 0){
++	 bp->data[i/8] |= m ;
++        log_write(bp);
++	      brelse(bp);
++        t_no = i/8;
++        t_index = i%8;
++        bp = bread(2,(gd[grp].bg_inode_table + t_no));
++        memmove(&ip, bp->data, BSIZE);
++        ip[t_index].i_mode = type;
++        memmove(bp->data,&ip, BSIZE);
++        log_write(bp);
++        brelse(bp);
++        ext2_iget(2,grp*ext2_sb.s_blocks_per_group + i);
++        return 0;
++      }
++    }
++  }
++  return 0;
++}
++
++// Copy inode to disk
++void
++ext2_iupdate(struct ext2_inode *ip)
++{
++  struct buf *bp;
++  struct ext2_inode *ip1[8];
++  int no , grp_no , grp_index, t_no , t_index;
++  no = ip->num;
++  grp_no = no/ext2_sb.s_inodes_per_group;
++  grp_index = no%ext2_sb.s_blocks_per_group;
++  t_no = grp_index/8;
++  t_index = grp_index%8;
++  bp = bread(ip->dev,(gd[grp_no].bg_inode_table + t_no));
++  memmove(&ip1, bp->data, BSIZE);
++  memmove(&ip1[t_index],&ip , sizeof(struct ext2_inode));
++  memmove(&bp->data,&ip1,BSIZE);
++  log_write(bp);
++  brelse(bp);
++}
++
++// Find the inode with number inum on device
++struct ext2_inode*
++ext2_iget(uint dev, uint inum)
++{
++	struct ext2_inode *ip, *empty;
++  int count = 0;
++  acquire(&ext2_icache.lock);
++  // Is the inode already cached?
++  empty = 0;
++  for(ip = &ext2_icache.inode[0]; ip < &ext2_icache.inode[5112]; ip++){
++    if(ip->ref > 0 && ip->dev == dev && count == inum){
++      ip->ref++;
++      release(&ext2_icache.lock);
++      return ip;
++    }
++    count = count + 1;
++    if(empty == 0 && ip->ref == 0)    // Remember empty slot.
++      empty = ip;
++  }
++
++  // Recycle an inode cache entry.
++  if(empty == 0)
++    panic("iget: no inodes");
++
++  ip = empty;
++  ip->dev = dev;
++  ip->ref = 1;
++  ip->valid = 0;
++  ip->num = inum;
++  release(&ext2_icache.lock);
++  return ip;
++}
++
++// Increment reference count
++struct ext2_inode*
++ext2_idup(struct ext2_inode *ip)
++{
++  acquire(&ext2_icache.lock);
++  ip->ref++;
++  release(&ext2_icache.lock);
++  return ip;
++}
++
++// Lock inode and read from disk (if necessary)
++void
++ext2_ilock(struct ext2_inode *ip)
++{
++  struct buf *bp;
++  struct ext2_inode ip1[8];
++  int grp_no , grp_index ;
++  if(ip == 0 || ip->ref < 1)
++    panic("ilock");
++  acquiresleep(&ip->lock);
++  if(ip->valid == 0){
++    int no = ip->num;
++    grp_no = no/ext2_sb.s_inodes_per_group;
++    grp_index = no%ext2_sb.s_blocks_per_group;
++    int t_no = grp_index/8;
++    int t_index = grp_index%8;
++    bp = bread(ip->dev,(gd[grp_no].bg_inode_table + t_no));
++    memmove(&ip1, bp->data, BSIZE);
++    memmove(&ip,&ip1[t_index],sizeof(struct ext2_inode));
++    brelse(bp);
++    ip->valid = 1;
++    if(ip->i_mode == 0)
++      panic("ilock: no type");
++  }
++}
++
++// Unlock given inode
++void
++ext2_iunlock(struct ext2_inode *ip)
++{
++  if(ip == 0 || !holdingsleep(&ip->lock) || ip->ref < 1)
++    panic("iunlock");
++  releasesleep(&ip->lock);
++}
++
++//Drop reference to inode
++//If that was last one, make it free inode
++void
++ext2_iput(struct ext2_inode *ip)
++{
++	acquiresleep(&ip->lock);
++  if(ip->valid && ip->i_links_count == 0){
++    acquire(&ext2_icache.lock);
++    int r = ip->ref;
++    release(&ext2_icache.lock);
++    if(r == 1){
++      // inode has no links and no other references: truncate and free.
++      ext2_itrunc(ip);
++      ip->i_mode = 0;
++      ext2_iupdate(ip);
++      ip->valid = 0;
++    }
++  }
++  releasesleep(&ip->lock);
++
++  acquire(&ext2_icache.lock);
++  ip->ref--;
++  release(&ext2_icache.lock);
++}
++
++void
++ext2_iunlockput(struct ext2_inode *ip)
++{
++  ext2_iunlock(ip);
++  ext2_iput(ip);
++}
++
++///////////////////////////////////////// ??? /////////////////
++uint
++ext2_bmap(struct ext2_inode *ip, uint bn)
++{
++	return 0;
++}
++
++// Discard content of inode
++void
++ext2_itrunc(struct ext2_inode *ip)
++{
++    int i, j, k;
++    struct buf *bp, *bp2;
++    uint *a, *b, *c;
++
++    // Free all direct and single indirect blocks
++    for (i = 0; i < EXT2_NDIR_BLOCKS; i++) {
++        if (ip->i_block[i]) {
++            ext2_bfree(ip->dev, ip->i_block[i]);
++            ip->i_block[i] = 0;
++        }
++    }
++    if (ip->i_block[EXT2_IND_BLOCK]) {
++        bp = bread(ip->dev, ip->i_block[EXT2_IND_BLOCK]);
++        a = (uint*)bp->data;
++        for (j = 0; j < (1024/(sizeof(struct ext2_group_desc))); j++) {
++            if (a[j]) {
++                ext2_bfree(ip->dev, a[j]);
++                a[j] = 0;
++            }
++        }
++        brelse(bp);
++        ext2_bfree(ip->dev, ip->i_block[EXT2_IND_BLOCK]);
++        ip->i_block[EXT2_IND_BLOCK] = 0;
++    }
++
++    // Free all second-level indirect blocks
++    if (ip->i_block[EXT2_DIND_BLOCK]) {
++        bp = bread(ip->dev, ip->i_block[EXT2_DIND_BLOCK]);
++        a = (uint*)bp->data;
++        for (j = 0; j < (1024/(sizeof(struct ext2_group_desc))); j++) {
++            if (a[j]) {
++                bp2 = bread(ip->dev, a[j]);
++                b = (uint*)bp2->data;
++                for (k = 0; k < (1024/(sizeof(struct ext2_group_desc))); k++) {
++                    if (b[k]) {
++                        ext2_bfree(ip->dev, b[k]);
++                        b[k] = 0;
++                    }
++                }
++                brelse(bp2);
++                ext2_bfree(ip->dev, a[j]);
++                a[j] = 0;
++            }
++        }
++        brelse(bp);
++        ext2_bfree(ip->dev, ip->i_block[EXT2_DIND_BLOCK]);
++        ip->i_block[EXT2_DIND_BLOCK] = 0;
++    }
++
++    // Free all third-level indirect blocks
++    if (ip->i_block[EXT2_TIND_BLOCK]) {
++        bp = bread(ip->dev, ip->i_block[EXT2_TIND_BLOCK]);
++        a = (uint*)bp->data;
++        for (j = 0; j < (1024/(sizeof(struct ext2_group_desc))); j++) {
++            if (a[j]) {
++                bp2 = bread(ip->dev, a[j]);
++                b = (uint*)bp2->data;
++                for (k = 0; k < (1024/(sizeof(struct ext2_group_desc))); k++) {
++                    if (b[k]) {
++                        struct buf *bp3 = bread(ip->dev, b[k]);
++                        c = (uint*)bp3->data;
++                        for (int l = 0; l < (1024/(sizeof(struct ext2_group_desc))); l++) {
++                            if (c[l]) {
++                                ext2_bfree(ip->dev, c[l]);
++                                c[l] = 0;
++                            }
++                        }
++                        brelse(bp3);
++                        ext2_bfree(ip->dev, b[k]);
++                        b[k] = 0;
++                    }
++                }
++                brelse(bp2);
++                ext2_bfree(ip->dev, a[j]);
++                a[j] = 0;
++            }
++        }
++        brelse(bp);
++        ext2_bfree(ip->dev, ip->i_block[EXT2_TIND_BLOCK]);
++        ip->i_block[EXT2_TIND_BLOCK] = 0;
++    }
++
++}
++
++// Read data from inode
++// int
++// ext2_readi(struct ext2_inode *ip, char *dst, uint off, uint n)
++// {
++//   uint tot, m;
++//   struct buf *bp;
++
++//   if(ip->i_mode == E_DEV){
++//     if(ip->major < 0 || ip->major >= NDEV || !ext2_devsw[ip->major].read)
++//       return -1;
++//     return ext2_devsw[ip->major].read(ip, dst, n);
++//   }
++
++//   if(off > ip->i_size || off + n < off)
++//     return -1;
++//   if(off + n > ip->i_size)
++//     n = ip->i_size - off;
++
++//   for(tot=0; tot<n; tot+=m, off+=m, dst+=m){
++//     bp = bread(ip->dev, ext2_bmap(ip, off/BSIZE));
++//     m = min(n - tot, BSIZE - off%BSIZE);
++//     memmove(dst, bp->data + off%BSIZE, m);
++//     brelse(bp);
++//   }
++// 	return 0;
++// }
++int
++ext2_readi(struct ext2_inode *ip, char *dst, uint off, uint n)
++{
++  return 0;
++}
++
++// Write to inode
++int
++ext2_writei(struct ext2_inode *ip, char *src, uint off, uint n)
++{
++	return 0;
++}
++
++/////// Directories///////
++
++
++// Look for directory
++struct ext2_inode*
++ext2_dirlookup(struct ext2_inode *ip, char *name, uint poff)
++{
++  uint off, inum;
++  struct ext2_dir_entry de;
++  if(ip->i_mode != E_DIR)
++    panic("dirlookup not DIR");
++
++  for(off = 0; off < ip->i_size; off += de.rec_len){
++    if(ext2_readi(ip, (char*)&de, off, sizeof(de)) != sizeof(de))
++      panic("dirlookup read");
++    if(de.inode == 0)
++      continue;
++    if(poff == de.name_len && strncmp(name, de.name, de.name_len) == 0){
++      poff = off;
++      inum = de.inode;
++      return ext2_iget(ip->dev, inum);
++    }
++  }
++	return 0;
++}
++
++// write new directory
++// write new directory
++int
++ext2_dirlink(struct ext2_inode *dp, char *name, uint inum)
++{
++  int off;
++  struct dirent de;
++  struct ext2_inode *ip;
++
++  // Check that name is not present.
++  if((ip = ext2_dirlookup(dp, name, 0)) != 0){
++    ext2_iput(ip);
++    return -1;
++  }
++  // Look for an empty dirent.
++  for(off = 0; off < dp->i_size; off += sizeof(de)){
++    if(ext2_readi(dp, (char*)&de, off, sizeof(de)) != sizeof(de))
++      panic("dirlink read");
++    if(de.inum == 0)
++      break;
++  }
++  strncpy(de.name, name, DIRSIZ);
++  de.inum = inum;
++  if(ext2_writei(dp, (char*)&de, off, sizeof(de)) != sizeof(de))
++    panic("dirlink");
++  return 0;
++}
+diff --git a/ext2fs.h b/ext2fs.h
+new file mode 100644
+index 0000000..feef9f0
+--- /dev/null
++++ b/ext2fs.h
+@@ -0,0 +1,178 @@
++#define ext2fs_size              10485760  //size of ext2 file system in byte
++
++#define EXT2_LABEL_LEN                          16
++
++#define EXT2_BAD_INO             1      /* Bad blocks inode */
++#define EXT2_ROOT_INO            2      /* Root inode */
++#define EXT4_USR_QUOTA_INO       3      /* User quota inode */
++#define EXT4_GRP_QUOTA_INO       4      /* Group quota inode */
++#define EXT2_BOOT_LOADER_INO     5      /* Boot loader inode */
++#define EXT2_UNDEL_DIR_INO       6      /* Undelete directory inode */
++#define EXT2_RESIZE_INO          7      /* Reserved group descriptors inode */
++#define EXT2_JOURNAL_INO         8      /* Journal inode */
++#define EXT2_EXCLUDE_INO         9      /* The "exclude" inode, for snapshots */
++#define EXT4_REPLICA_INO        10      /* Used by non-upstream feature */
++
++/*
++ * The second extended file system magic number
++ */
++#define EXT2_SUPER_MAGIC        0xEF53
++#ifdef __KERNEL__
++#define EXT2_SB(sb)     (&((sb)->u.ext2_sb))
++#else
++/* Assume that user mode programs are passing in an ext2fs superblock, not
++ * a kernel struct super_block.  This will allow us to call the feature-test
++ * macros from user land. */
++#define EXT2_SB(sb)     (sb)
++#endif
++#define EXT2_LINK_MAX           65000
++/*
++ * Macro-instructions used to manage several block sizes
++ */
++#define EXT2_MIN_BLOCK_LOG_SIZE         10      /* 1024 */
++#define EXT2_MAX_BLOCK_LOG_SIZE         16      /* 65536 */
++#define EXT2_MIN_BLOCK_SIZE     (1 << EXT2_MIN_BLOCK_LOG_SIZE)
++#define EXT2_MAX_BLOCK_SIZE     (1 << EXT2_MAX_BLOCK_LOG_SIZE)
++#ifdef __KERNEL__
++#define EXT2_BLOCK_SIZE(s)      ((s)->s_blocksize)
++#define EXT2_BLOCK_SIZE_BITS(s) ((s)->s_blocksize_bits)
++#define EXT2_ADDR_PER_BLOCK_BITS(s)     (EXT2_SB(s)->addr_per_block_bits)
++#define EXT2_INODE_SIZE(s)      (EXT2_SB(s)->s_inode_size)
++#define EXT2_FIRST_INO(s)       (EXT2_SB(s)->s_first_ino)
++#else
++#define EXT2_BLOCK_SIZE(s)      (EXT2_MIN_BLOCK_SIZE << (s)->s_log_block_size)
++#define EXT2_BLOCK_SIZE_BITS(s) ((s)->s_log_block_size + 10)
++#define EXT2_INODE_SIZE(s)      (((s)->s_rev_level == EXT2_GOOD_OLD_REV) ? \
++                                 EXT2_GOOD_OLD_INODE_SIZE : (s)->s_inode_size)
++#define EXT2_FIRST_INO(s)       (((s)->s_rev_level == EXT2_GOOD_OLD_REV) ? \
++                                 EXT2_GOOD_OLD_FIRST_INO : (s)->s_first_ino)
++#endif
++#define EXT2_ADDR_PER_BLOCK(s)  (EXT2_BLOCK_SIZE(s) / sizeof(__u32))
++
++/*
++ * Macro-instructions used to manage group descriptors
++ */
++#define EXT2_SBLOCK_OFFSET 1024 // Offset of the superblock in bytes
++#define EXT2_BLOCK_GROUP_DESCRIPTOR_OFFSET 2048 // Offset of the block group descriptor table in byte
++#define EXT2_MIN_DESC_SIZE             32
++#define EXT2_MIN_DESC_SIZE_64BIT       64
++#define EXT2_MAX_DESC_SIZE             EXT2_MIN_BLOCK_SIZE
++#define EXT2_DESC_SIZE(s)                                                \
++        (ext2fs_has_feature_64bit(s) ? (s)->s_desc_size : EXT2_MIN_DESC_SIZE)
++#define EXT2_BLOCKS_PER_GROUP(s)        (EXT2_SB(s)->s_blocks_per_group)
++#define EXT2_INODES_PER_GROUP(s)        (EXT2_SB(s)->s_inodes_per_group)
++#define EXT2_CLUSTERS_PER_GROUP(s)      (EXT2_SB(s)->s_clusters_per_group)
++#define EXT2_INODES_PER_BLOCK(s)        (EXT2_BLOCK_SIZE(s)/EXT2_INODE_SIZE(s))
++/* limits imposed by 16-bit value gd_free_{blocks,inode}_count */
++#define EXT2_MAX_BLOCKS_PER_GROUP(s)    ((((unsigned) 1 << 16) - 8) *   \
++                                         (EXT2_CLUSTER_SIZE(s) / \
++                                          EXT2_BLOCK_SIZE(s)))
++#define EXT2_MAX_CLUSTERS_PER_GROUP(s)  (((unsigned) 1 << 16) - 8)
++#define EXT2_MAX_INODES_PER_GROUP(s)    (((unsigned) 1 << 16) - \
++                                         EXT2_INODES_PER_BLOCK(s))
++#ifdef __KERNEL__
++#define EXT2_DESC_PER_BLOCK(s)          (EXT2_SB(s)->s_desc_per_block)
++#define EXT2_DESC_PER_BLOCK_BITS(s)     (EXT2_SB(s)->s_desc_per_block_bits)
++#else
++#define EXT2_DESC_PER_BLOCK(s)          (EXT2_BLOCK_SIZE(s) / EXT2_DESC_SIZE(s))
++#endif
++
++#define EXT2_GROUPS_TO_BLOCKS(s, g)   ((blk64_t) EXT2_BLOCKS_PER_GROUP(s) * \
++                                       (g))
++#define EXT2_GROUPS_TO_CLUSTERS(s, g) ((blk64_t) EXT2_CLUSTERS_PER_GROUP(s) * \
++                                       (g))
++
++/*
++ * Constants relative to the data blocks
++ */
++#define EXT2_NDIR_BLOCKS                12
++#define EXT2_IND_BLOCK                  EXT2_NDIR_BLOCKS
++#define EXT2_DIND_BLOCK                 (EXT2_IND_BLOCK + 1)
++#define EXT2_TIND_BLOCK                 (EXT2_DIND_BLOCK + 1)
++#define EXT2_N_BLOCKS                   (EXT2_TIND_BLOCK + 1)
++
++struct ext2_super_block {
++/*000*/	__u32	s_inodes_count;		/* Inodes count */
++	__u32	s_blocks_count;		/* Blocks count */
++	__u32	s_r_blocks_count;	/* Reserved blocks count */
++	__u32	s_free_blocks_count;	/* Free blocks count */
++/*010*/	__u32	s_free_inodes_count;	/* Free inodes count */
++	__u32	s_first_data_block;	/* First Data Block */
++	__u32	s_log_block_size;	/* Block size */
++	__u32	s_log_cluster_size;	/* Allocation cluster size */
++/*020*/	__u32	s_blocks_per_group;	/* # Blocks per group */
++	__u32	s_inodes_per_group;	/* # Inodes per group */
++	__u16	s_magic;		/* Magic signature */
++	__u16	s_state;		/* File system state */
++	__u16	s_errors;		/* Behaviour when detecting errors */
++	__u32	s_first_ino;		/* First non-reserved inode */
++	__u16   s_inode_size;		/* size of inode structure */
++	__u16	s_block_group_nr;	/* block group # of this superblock */
++/*078*//* __u8    s_volume_name[EXT2_LABEL_LEN] __nonstring; */     /* volume name, no NUL? */
++	__u32	s_last_orphan;		/* start of list of inodes to delete */
++	__u16	s_desc_size;		/* Group desc. size: INCOMPAT_64BIT */
++	__u32	s_first_meta_bg;	/* First metablock group */
++        __u32   s_mkfs_time;            /* When the filesystem was created */
++};
++
++struct ext2_inode {
++/*00*/	__u16	i_mode;		/* File mode */
++	__u16	i_uid;		/* Low 16 bits of Owner Uid */
++	__u32	i_size;		/* Size in bytes */
++	__u32	i_atime;	/* Access time */
++	__u32	i_ctime;	/* Inode change time */
++/*10*/	__u32	i_mtime;	/* Modification time */
++	__u32	i_dtime;	/* Deletion Time */
++	__u16	i_gid;		/* Low 16 bits of Group Id */
++	__u16	i_links_count;	/* Links count */
++	__u32	i_blocks;	/* Blocks count */
++/*20*/	__u32	i_flags;	/* File flags */
++		__u32   num;    /*Inode no.*/
++/*28*/	__u32	i_block[EXT2_N_BLOCKS];/* Pointers to blocks */
++/*64*/	__u32	ref;	/* Refrence count */
++	__u32	dev;	/* Device no. */
++	__u32	i_size_high;
++/*70*/	__u32	valid;
++	__u16 major;
++	__u16 minor;
++	struct sleeplock lock;
++};
++
++struct ext2_group_desc
++{
++	__u32	bg_block_bitmap;	/* Blocks bitmap block */
++	__u32	bg_inode_bitmap;	/* Inodes bitmap block */
++	__u32	bg_inode_table;		/* Inodes table block */
++	__u16	bg_free_blocks_count;	/* Free blocks count */
++	__u16	bg_free_inodes_count;	/* Free inodes count */
++	__u16	bg_used_dirs_count;	/* Directories count */
++	__u16	bg_flags;
++	__u32	bg_exclude_bitmap_lo;	/* Exclude bitmap for snapshots */
++	__u16	bg_block_bitmap_csum_lo;/* crc32c(s_uuid+grp_num+bitmap) LSB */
++	__u16	bg_inode_bitmap_csum_lo;/* crc32c(s_uuid+grp_num+bitmap) LSB */
++	__u16	bg_itable_unused;	/* Unused inodes count */
++	__u16	bg_checksum;		/* crc16(s_uuid+group_num+group_desc)*/
++};
++
++#define EXT2_NAME_LEN 255
++
++struct ext2_dir_entry {
++        __u32   inode;                  /* Inode number */
++        __u16   rec_len;                /* Directory entry length */
++        __u16   name_len;               /* Name length */
++        char    name[EXT2_NAME_LEN];    /* File name */
++};
++
++// ext2fs.c
++void	ext2_iinit(int dev);
++int	ext2_balloc(int blck);
++void ext2_bfree(int dev, uint b);
++struct ext2_inode* ext2_ialloc(uint dev, short type);
++struct ext2_inode* ext2_iget(uint dev, uint inum);
++
++// struct ext2_devsw ext2_devsw[NDEV];
++// struct ext2_devsw {
++//   int (*read)(struct ext2_inode* ip, char*, int);
++//   int (*write)(struct ext2_inode* ip, char*, int);
++// };
++// extern struct ext2_devsw ext2_devsw[];
+diff --git a/file.c b/file.c
+index 24b32c2..fe5e1cc 100644
+--- a/file.c
++++ b/file.c
+@@ -84,9 +84,9 @@ int
+ filestat(struct file *f, struct stat *st)
+ {
+   if(f->type == FD_INODE){
+-    ilock(f->ip);
+-    stati(f->ip, st);
+-    iunlock(f->ip);
++    f->ip->iops->ilock(f->ip);
++    f->ip->iops->stati(f->ip, st);
++    f->ip->iops->iunlock(f->ip);
+     return 0;
+   }
+   return -1;
+@@ -103,10 +103,10 @@ fileread(struct file *f, char *addr, int n)
+   if(f->type == FD_PIPE)
+     return piperead(f->pipe, addr, n);
+   if(f->type == FD_INODE){
+-    ilock(f->ip);
+-    if((r = readi(f->ip, addr, f->off, n)) > 0)
++    f->ip->iops->ilock(f->ip);
++    if((r = f->ip->iops->readi(f->ip, addr, f->off, n)) > 0)
+       f->off += r;
+-    iunlock(f->ip);
++    f->ip->iops->iunlock(f->ip);
+     return r;
+   }
+   panic("fileread");
+@@ -138,10 +138,10 @@ filewrite(struct file *f, char *addr, int n)
+         n1 = max;
+ 
+       begin_op();
+-      ilock(f->ip);
+-      if ((r = writei(f->ip, addr + i, f->off, n1)) > 0)
++      f->ip->iops->ilock(f->ip);
++      if ((r = f->ip->iops->writei(f->ip, addr + i, f->off, n1)) > 0)
+         f->off += r;
+-      iunlock(f->ip);
++      f->ip->iops->iunlock(f->ip);
+       end_op();
+ 
+       if(r < 0)
+diff --git a/file.h b/file.h
+index 84d6cf3..20f31d9 100644
+--- a/file.h
++++ b/file.h
+@@ -1,3 +1,5 @@
++void            init_op(struct inode *ip);
++
+ struct file {
+   enum { FD_NONE, FD_PIPE, FD_INODE } type;
+   int ref; // reference count
+@@ -51,7 +53,7 @@ struct inode_operations{
+   int (*readi)(struct inode *ip, char *dst, uint off, uint n);
+   int (*writei)(struct inode *ip, char *src, uint off, uint n);
+   int (*dirlink)(struct inode *dp, char *name, uint inum);
+-  //int (*unlink)( struct inode * dp , uint off );
++  int (*unlink)( struct inode * dp , uint off );
+   int (*isdirempty)(struct inode *dp);
+ };
+ 
+diff --git a/fs.c b/fs.c
+index 4f91ecd..a32bf0f 100644
+--- a/fs.c
++++ b/fs.c
+@@ -8,7 +8,6 @@
+ // This file contains the low-level file system manipulation
+ // routines.  The (higher-level) system call implementations
+ // are in sysfile.c.
+-
+ #include "types.h"
+ #include "defs.h"
+ #include "param.h"
+@@ -20,26 +19,47 @@
+ #include "fs.h"
+ #include "buf.h"
+ #include "file.h"
++#include "defs1.h"
++#include "ext2fs.h"
+ 
+ #define min(a, b) ((a) < (b) ? (a) : (b))
+ static void itrunc(struct inode*);
+ // there should be one superblock per disk device, but we run with
+ // only one device
+-struct superblock sb; 
++struct superblock sb;
++
++struct inode_operations xv6_inode_ops = {
++  .dirlookup = &dirlookup,
++  .iupdate = &iupdate,
++  .itrunc = &itrunc,
++  .bmap = &bmap,
++  .ilock = &ilock,
++  .iunlock = &iunlock,
++  .stati = &stati,
++  .readi = &readi,
++  .writei = &writei,
++  .dirlink = &dirlink,
++  .isdirempty = &isdirempty
++};
++
++extern struct inode *ext2_root_no;
+ 
+ // Read the super block.
+ void
+ readsb(int dev, struct superblock *sb)
+ {
+   struct buf *bp;
+-
++  struct ext2_super_block sb1;
+   bp = bread(dev, 1);
+   memmove(sb, bp->data, sizeof(*sb));
+   brelse(bp);
++  bp = bread(2,2);
++  memmove(&sb1, bp->data, sizeof(sb1));
++  brelse(bp);
+ }
+ 
+ // Zero a block.
+-static void
++void
+ bzero(int dev, int bno)
+ {
+   struct buf *bp;
+@@ -60,6 +80,7 @@ balloc(uint dev)
+   struct buf *bp;
+ 
+   bp = 0;
++  ext2_ialloc(2,2);
+   for(b = 0; b < sb.size; b += BPB){
+     bp = bread(dev, BBLOCK(b, sb));
+     for(bi = 0; bi < BPB && b + bi < sb.size; bi++){
+@@ -161,7 +182,7 @@ bfree(int dev, uint b)
+ //
+ // An ip->lock sleep-lock protects all ip-> fields other than ref,
+ // dev, and inum.  One must hold ip->lock in order to
+-// read or write that inode's ip->valid, ip->size, ip->type, &c.
++//read or write that inode's ip->valid, ip->size, ip->type, &c.
+ 
+ struct {
+   struct spinlock lock;
+@@ -183,6 +204,7 @@ iinit(int dev)
+  inodestart %d bmap start %d\n", sb.size, sb.nblocks,
+           sb.ninodes, sb.nlog, sb.logstart, sb.inodestart,
+           sb.bmapstart);
++  //ext2_iinit(2);
+ }
+ 
+ static struct inode* iget(uint dev, uint inum);
+@@ -192,7 +214,7 @@ static struct inode* iget(uint dev, uint inum);
+ // Mark it as allocated by  giving it type type.
+ // Returns an unlocked but allocated and referenced inode.
+ struct inode*
+-ialloc(uint dev, short type)
++xv6_ialloc(uint dev, short type)
+ {
+   int inum;
+   struct buf *bp;
+@@ -266,8 +288,9 @@ iget(uint dev, uint inum)
+   ip->inum = inum;
+   ip->ref = 1;
+   ip->valid = 0;
+-  release(&icache.lock);
+-
++  ip->iops = &xv6_inode_ops;
++  //ip->iops = &iops1;
++  release(&icache.lock); 
+   return ip;
+ }
+ 
+@@ -338,9 +361,9 @@ iput(struct inode *ip)
+     release(&icache.lock);
+     if(r == 1){
+       // inode has no links and no other references: truncate and free.
+-      itrunc(ip);
++      ip->iops->itrunc(ip);
+       ip->type = 0;
+-      iupdate(ip);
++      ip->iops->iupdate(ip);
+       ip->valid = 0;
+     }
+   }
+@@ -355,7 +378,7 @@ iput(struct inode *ip)
+ void
+ iunlockput(struct inode *ip)
+ {
+-  iunlock(ip);
++  ip->iops->iunlock(ip);
+   iput(ip);
+ }
+ 
+@@ -369,7 +392,7 @@ iunlockput(struct inode *ip)
+ 
+ // Return the disk block address of the nth block in inode ip.
+ // If there is no such block, bmap allocates one.
+-static uint
++uint
+ bmap(struct inode *ip, uint bn)
+ {
+   uint addr, *a;
+@@ -431,7 +454,7 @@ itrunc(struct inode *ip)
+   }
+ 
+   ip->size = 0;
+-  iupdate(ip);
++  ip->iops->iupdate(ip);
+ }
+ 
+ // Copy stat information from inode.
+@@ -467,7 +490,7 @@ readi(struct inode *ip, char *dst, uint off, uint n)
+     n = ip->size - off;
+ 
+   for(tot=0; tot<n; tot+=m, off+=m, dst+=m){
+-    bp = bread(ip->dev, bmap(ip, off/BSIZE));
++    bp = bread(ip->dev, ip->iops->bmap(ip, off/BSIZE));
+     m = min(n - tot, BSIZE - off%BSIZE);
+     memmove(dst, bp->data + off%BSIZE, m);
+     brelse(bp);
+@@ -496,7 +519,7 @@ writei(struct inode *ip, char *src, uint off, uint n)
+     return -1;
+ 
+   for(tot=0; tot<n; tot+=m, off+=m, src+=m){
+-    bp = bread(ip->dev, bmap(ip, off/BSIZE));
++    bp = bread(ip->dev, ip->iops->bmap(ip, off/BSIZE));
+     m = min(n - tot, BSIZE - off%BSIZE);
+     memmove(bp->data + off%BSIZE, src, m);
+     log_write(bp);
+@@ -505,7 +528,7 @@ writei(struct inode *ip, char *src, uint off, uint n)
+ 
+   if(n > 0 && off > ip->size){
+     ip->size = off;
+-    iupdate(ip);
++    ip->iops->iupdate(ip);
+   }
+   return n;
+ }
+@@ -531,7 +554,7 @@ dirlookup(struct inode *dp, char *name, uint *poff)
+     panic("dirlookup not DIR");
+ 
+   for(off = 0; off < dp->size; off += sizeof(de)){
+-    if(readi(dp, (char*)&de, off, sizeof(de)) != sizeof(de))
++    if(dp->iops->readi(dp, (char*)&de, off, sizeof(de)) != sizeof(de))
+       panic("dirlookup read");
+     if(de.inum == 0)
+       continue;
+@@ -556,14 +579,14 @@ dirlink(struct inode *dp, char *name, uint inum)
+   struct inode *ip;
+ 
+   // Check that name is not present.
+-  if((ip = dirlookup(dp, name, 0)) != 0){
++  if((ip = dp->iops->dirlookup(dp, name, 0)) != 0){
+     iput(ip);
+     return -1;
+   }
+ 
+   // Look for an empty dirent.
+   for(off = 0; off < dp->size; off += sizeof(de)){
+-    if(readi(dp, (char*)&de, off, sizeof(de)) != sizeof(de))
++    if(dp->iops->readi(dp, (char*)&de, off, sizeof(de)) != sizeof(de))
+       panic("dirlink read");
+     if(de.inum == 0)
+       break;
+@@ -571,7 +594,7 @@ dirlink(struct inode *dp, char *name, uint inum)
+ 
+   strncpy(de.name, name, DIRSIZ);
+   de.inum = inum;
+-  if(writei(dp, (char*)&de, off, sizeof(de)) != sizeof(de))
++  if(dp->iops->writei(dp, (char*)&de, off, sizeof(de)) != sizeof(de))
+     panic("dirlink");
+ 
+   return 0;
+@@ -625,24 +648,31 @@ static struct inode*
+ namex(char *path, int nameiparent, char *name)
+ {
+   struct inode *ip, *next;
+-
++  struct ext2_inode *ip1;
++  if(strncmp(path , "/mnt" , 4) == 0 ){
++    cprintf("Hi i am in mnt");
++    ip1 = ext2_iget(2,2);
++    cprintf("i_mode: %x\n", ip1->i_mode);
++
++    cprintf("\n\n\n %d \n\n\n",ip1->i_flags);
++  }							// /a/b/c
+   if(*path == '/')
+     ip = iget(ROOTDEV, ROOTINO);
+   else
+     ip = idup(myproc()->cwd);
+ 
+   while((path = skipelem(path, name)) != 0){
+-    ilock(ip);
++    ip->iops->ilock(ip);
+     if(ip->type != T_DIR){
+       iunlockput(ip);
+       return 0;
+     }
+     if(nameiparent && *path == '\0'){
+       // Stop one level early.
+-      iunlock(ip);
++      ip->iops->iunlock(ip);
+       return ip;
+     }
+-    if((next = dirlookup(ip, name, 0)) == 0){
++    if((next = ip->iops->dirlookup(ip, name, 0)) == 0){
+       iunlockput(ip);
+       return 0;
+     }
+@@ -668,10 +698,3 @@ nameiparent(char *path, char *name)
+ {
+   return namex(path, 1, name);
+ }
+-
+-
+-
+-void init_op(struct inode *ip)
+-{
+-  ip->iops->readi = &readi;
+-}
+\ No newline at end of file
+diff --git a/fs.h b/fs.h
+index 3214f1d..d03baa2 100644
+--- a/fs.h
++++ b/fs.h
+@@ -3,7 +3,7 @@
+ 
+ 
+ #define ROOTINO 1  // root i-number
+-#define BSIZE 512  // block size
++#define BSIZE 1024  // block size
+ 
+ // Disk layout:
+ // [ boot block | super block | log | inode blocks |
+@@ -54,4 +54,3 @@ struct dirent {
+   ushort inum;
+   char name[DIRSIZ];
+ };
+-
+diff --git a/ide.c b/ide.c
+index b4c0b1f..3e0ef38 100644
+--- a/ide.c
++++ b/ide.c
+@@ -32,15 +32,16 @@ static struct spinlock idelock;
+ static struct buf *idequeue;
+ 
+ static int havedisk1;
++static int havedisk2;
+ static void idestart(struct buf*);
+ 
+ // Wait for IDE disk to become ready.
+ static int
+-idewait(int checkerr)
++idewait(int checkerr, int portno)
+ {
+   int r;
+ 
+-  while(((r = inb(0x1f7)) & (IDE_BSY|IDE_DRDY)) != IDE_DRDY)
++  while(((r = inb(portno + 7)) & (IDE_BSY|IDE_DRDY)) != IDE_DRDY)
+     ;
+   if(checkerr && (r & (IDE_DF|IDE_ERR)) != 0)
+     return -1;
+@@ -48,13 +49,14 @@ idewait(int checkerr)
+ }
+ 
+ void
+-ideinit(void)
++ideinit()
+ {
+   int i;
+ 
+   initlock(&idelock, "ide");
+   ioapicenable(IRQ_IDE, ncpu - 1);
+-  idewait(0);
++  //idewait(0);
++  ioapicenable(IRQ_IDE + 1, ncpu - 1);
+ 
+   // Check if disk 1 is present
+   outb(0x1f6, 0xe0 | (1<<4));
+@@ -65,6 +67,14 @@ ideinit(void)
+     }
+   }
+ 
++  outb(0x176, 0xe0 | (2<<4));
++  for(i=0; i<1000; i++){
++    if(inb(0x177) != 0){
++      havedisk2 = 1;
++      break;
++    }
++}
++
+   // Switch back to disk 0.
+   outb(0x1f6, 0xe0 | (0<<4));
+ }
+@@ -75,8 +85,15 @@ idestart(struct buf *b)
+ {
+   if(b == 0)
+     panic("idestart");
+-  if(b->blockno >= FSSIZE)
++  if(b->blockno >= 10000)
+     panic("incorrect blockno");
++
++  int portno;
++  if (b->dev <= 1)
++    portno = 0x1f0;//primary port
++  else
++    portno = 0x170;//secondary port
++
+   int sector_per_block =  BSIZE/SECTOR_SIZE;
+   int sector = b->blockno * sector_per_block;
+   int read_cmd = (sector_per_block == 1) ? IDE_CMD_READ :  IDE_CMD_RDMUL;
+@@ -84,30 +101,51 @@ idestart(struct buf *b)
+ 
+   if (sector_per_block > 7) panic("idestart");
+ 
+-  idewait(0);
++  /*idewait(0);
+   outb(0x3f6, 0);  // generate interrupt
+   outb(0x1f2, sector_per_block);  // number of sectors
+   outb(0x1f3, sector & 0xff);
+   outb(0x1f4, (sector >> 8) & 0xff);
+   outb(0x1f5, (sector >> 16) & 0xff);
+-  outb(0x1f6, 0xe0 | ((b->dev&1)<<4) | ((sector>>24)&0x0f));
++  outb(0x1f6, 0xe0 | ((b->dev&1)<<4) | ((sector>>24)&0x0f));*/
++  idewait(0, portno);
++  if (b->dev <= 1) {
++    outb(0x3f6, 0);  // generate interrupt to device 0 and 1
++  } else {
++    outb(0x376, 0);  // generate interrupt to device 2
++  }
++
++  outb(portno + 2, sector_per_block);//number of sectors
++  outb(portno + 3, sector & 0xff);
++  outb(portno + 4, (sector >> 8) & 0xff);
++  outb(portno + 5, (sector >> 16) & 0xff);
++  outb(portno + 6, 0xe0 | ((b->dev&1)<<4) | ((sector>>24)&0x0f));
++
+   if(b->flags & B_DIRTY){
+-    outb(0x1f7, write_cmd);
+-    outsl(0x1f0, b->data, BSIZE/4);
++    //outb(0x1f7, write_cmd);
++    //outsl(0x1f0, b->data, BSIZE/4);
++    outb(portno + 7, write_cmd);
++    outsl(portno, b->data, BSIZE/4);
+   } else {
+-    outb(0x1f7, read_cmd);
++   // outb(0x1f7, read_cmd);
++   outb(portno + 7, read_cmd);
+   }
+ }
+ 
+ // Interrupt handler.
+ void
+-ideintr(void)
++ideintr(int flag)
+ {
+   struct buf *b;
+-
++  int portno;
+   // First queued buffer is the active request.
+   acquire(&idelock);
+ 
++  if(flag == 0)//primary bus(device 0 and 1)
++	  portno = 0x1f0;
++  else // secondary bus(device 2)
++	  portno = 0x170;
++
+   if((b = idequeue) == 0){
+     release(&idelock);
+     return;
+@@ -115,8 +153,10 @@ ideintr(void)
+   idequeue = b->qnext;
+ 
+   // Read data if needed.
+-  if(!(b->flags & B_DIRTY) && idewait(1) >= 0)
+-    insl(0x1f0, b->data, BSIZE/4);
++ // if(!(b->flags & B_DIRTY) && idewait(1) >= 0)
++   // insl(0x1f0, b->data, BSIZE/4);
++  if(!(b->flags & B_DIRTY) && idewait(1, portno) >= 0)
++    insl(portno, b->data, BSIZE/4);
+ 
+   // Wake process waiting for this buf.
+   b->flags |= B_VALID;
+@@ -145,6 +185,8 @@ iderw(struct buf *b)
+     panic("iderw: nothing to do");
+   if(b->dev != 0 && !havedisk1)
+     panic("iderw: ide disk 1 not present");
++  if(b->dev != 0 && !havedisk2)
++    panic("iderw: ide disk 2 not present");
+ 
+   acquire(&idelock);  //DOC:acquire-lock
+ 
+@@ -160,7 +202,7 @@ iderw(struct buf *b)
+ 
+   // Wait for request to finish.
+   while((b->flags & (B_VALID|B_DIRTY)) != B_VALID){
+-    sleep(b, &idelock);
++    xv6_sleep(b, &idelock);
+   }
+ 
+ 
+diff --git a/ide1.c b/ide1.c
+new file mode 100644
+index 0000000..235d81e
+--- /dev/null
++++ b/ide1.c
+@@ -0,0 +1,168 @@
++// Simple PIO-based (non-DMA) IDE driver code.
++
++#include "types.h"
++#include "defs.h"
++#include "param.h"
++#include "memlayout.h"
++#include "mmu.h"
++#include "proc.h"
++#include "x86.h"
++#include "traps.h"
++#include "spinlock.h"
++#include "sleeplock.h"
++#include "fs.h"
++#include "buf.h"
++
++#define SECTOR_SIZE   512
++#define IDE_BSY       0x80
++#define IDE_DRDY      0x40
++#define IDE_DF        0x20
++#define IDE_ERR       0x01
++
++#define IDE_CMD_READ  0x20
++#define IDE_CMD_WRITE 0x30
++#define IDE_CMD_RDMUL 0xc4
++#define IDE_CMD_WRMUL 0xc5
++
++// idequeue points to the buf now being read/written to the disk.
++// idequeue->qnext points to the next buf to be processed.
++// You must hold idelock while manipulating queue.
++
++static struct spinlock idelock;
++static struct buf *idequeue;
++
++static int havedisk1;
++static void idestart(struct buf*);
++
++// Wait for IDE disk to become ready.
++static int
++idewait(int checkerr)
++{
++  int r;
++
++  while(((r = inb(0x1f7)) & (IDE_BSY|IDE_DRDY)) != IDE_DRDY)
++    ;
++  if(checkerr && (r & (IDE_DF|IDE_ERR)) != 0)
++    return -1;
++  return 0;
++}
++
++void
++ideinit(void)
++{
++  int i;
++
++  initlock(&idelock, "ide");
++  ioapicenable(IRQ_IDE, ncpu - 1);
++  idewait(0);
++
++  // Check if disk 1 is present
++  outb(0x1f6, 0xe0 | (1<<4));
++  for(i=0; i<1000; i++){
++    if(inb(0x1f8) != 0){
++      havedisk1 = 1;
++      break;
++    }
++  }
++
++  // Switch back to disk 0.
++  outb(0x1f6, 0xe0 | (0<<4));
++}
++
++// Start the request for b.  Caller must hold idelock.
++static void
++idestart(struct buf *b)
++{
++  if(b == 0)
++    panic("idestart");
++  if(b->blockno >= FSSIZE)
++    panic("incorrect blockno");
++  int sector_per_block =  BSIZE/SECTOR_SIZE;
++  int sector = b->blockno * sector_per_block;
++  int read_cmd = (sector_per_block == 1) ? IDE_CMD_READ :  IDE_CMD_RDMUL;
++  int write_cmd = (sector_per_block == 1) ? IDE_CMD_WRITE : IDE_CMD_WRMUL;
++
++  if (sector_per_block > 7) panic("idestart");
++
++  idewait(0);
++  outb(0x3f6, 0);  // generate interrupt
++  outb(0x1f2, sector_per_block);  // number of sectors
++  outb(0x1f3, sector & 0xff);
++  outb(0x1f4, (sector >> 8) & 0xff);
++  outb(0x1f5, (sector >> 16) & 0xff);
++  outb(0x1f6, 0xe0 | ((b->dev&1)<<4) | ((sector>>24)&0x0f));
++  if(b->flags & B_DIRTY){
++    outb(0x1f7, write_cmd);
++    outsl(0x1f0, b->data, BSIZE/4);
++  } else {
++    outb(0x1f7, read_cmd);
++  }
++}
++
++// Interrupt handler.
++void
++ideintr(void)
++{
++  struct buf *b;
++
++  // First queued buffer is the active request.
++  acquire(&idelock);
++
++  if((b = idequeue) == 0){
++    release(&idelock);
++    return;
++  }
++  idequeue = b->qnext;
++
++  // Read data if needed.
++  if(!(b->flags & B_DIRTY) && idewait(1) >= 0)
++    insl(0x1f0, b->data, BSIZE/4);
++
++  // Wake process waiting for this buf.
++  b->flags |= B_VALID;
++  b->flags &= ~B_DIRTY;
++  wakeup(b);
++
++  // Start disk on next buf in queue.
++  if(idequeue != 0)
++    idestart(idequeue);
++
++  release(&idelock);
++}
++
++//PAGEBREAK!
++// Sync buf with disk.
++// If B_DIRTY is set, write buf to disk, clear B_DIRTY, set B_VALID.
++// Else if B_VALID is not set, read buf from disk, set B_VALID.
++void
++iderw(struct buf *b)
++{
++  struct buf **pp;
++
++  if(!holdingsleep(&b->lock))
++    panic("iderw: buf not locked");
++  if((b->flags & (B_VALID|B_DIRTY)) == B_VALID)
++    panic("iderw: nothing to do");
++  if(b->dev != 0 && !havedisk1)
++    panic("iderw: ide disk 1 not present");
++
++  acquire(&idelock);  //DOC:acquire-lock
++
++  // Append b to idequeue.
++  b->qnext = 0;
++  for(pp=&idequeue; *pp; pp=&(*pp)->qnext)  //DOC:insert-queue
++    ;
++  *pp = b;
++
++  // Start disk if necessary.
++  if(idequeue == b)
++    idestart(b);
++
++  // Wait for request to finish.
++  while((b->flags & (B_VALID|B_DIRTY)) != B_VALID){
++    xv6_sleep(b, &idelock);
++  }
++
++
++  release(&idelock);
++}
+diff --git a/kalloc.c b/kalloc.c
+index 14cd4f4..ac8b87e 100644
+--- a/kalloc.c
++++ b/kalloc.c
+@@ -8,6 +8,7 @@
+ #include "memlayout.h"
+ #include "mmu.h"
+ #include "spinlock.h"
++#include "defs1.h"
+ 
+ void freerange(void *vstart, void *vend);
+ extern char end[]; // first address after kernel loaded from ELF file
+diff --git a/lapic.c b/lapic.c
+index b22bbd7..f7665de 100644
+--- a/lapic.c
++++ b/lapic.c
+@@ -9,6 +9,7 @@
+ #include "traps.h"
+ #include "mmu.h"
+ #include "x86.h"
++#include "defs1.h"
+ 
+ // Local APIC registers, divided by 4 for use as uint[] indices.
+ #define ID      (0x0020/4)   // ID
+diff --git a/log.c b/log.c
+index a64c0f6..7c2c08c 100644
+--- a/log.c
++++ b/log.c
+@@ -5,6 +5,7 @@
+ #include "sleeplock.h"
+ #include "fs.h"
+ #include "buf.h"
++#include "defs1.h"
+ 
+ // Simple logging that allows concurrent FS system calls.
+ //
+@@ -128,10 +129,10 @@ begin_op(void)
+   acquire(&log.lock);
+   while(1){
+     if(log.committing){
+-      sleep(&log, &log.lock);
++      xv6_sleep(&log, &log.lock);
+     } else if(log.lh.n + (log.outstanding+1)*MAXOPBLOCKS > LOGSIZE){
+       // this op might exhaust log space; wait for commit.
+-      sleep(&log, &log.lock);
++      xv6_sleep(&log, &log.lock);
+     } else {
+       log.outstanding += 1;
+       release(&log.lock);
+diff --git a/main.c b/main.c
+index 9924e64..5c49977 100644
+--- a/main.c
++++ b/main.c
+@@ -5,6 +5,7 @@
+ #include "mmu.h"
+ #include "proc.h"
+ #include "x86.h"
++#include "defs1.h"
+ 
+ static void startothers(void);
+ static void mpmain(void)  __attribute__((noreturn));
+diff --git a/mkfs.c b/mkfs.c
+index 8e011a7..78af62f 100644
+--- a/mkfs.c
++++ b/mkfs.c
+@@ -10,6 +10,7 @@
+ #include "fs.h"
+ #include "stat.h"
+ #include "param.h"
++#include "defs.h"
+ 
+ #ifndef static_assert
+ #define static_assert(a, b) do { switch (0) case 0: case (a): ; } while (0)
+@@ -19,7 +20,21 @@
+ 
+ // Disk layout:
+ // [ boot block | sb block | log | inode blocks | free bit map | data blocks ]
+-
++/*
++struct inode_operations xv6_inode_ops = {
++  .dirlookup = &dirlookup,
++  .iupdate = &iupdate,
++  .itrunc = &itrunc,
++  .bmap = &bmap,
++  .ilock = &ilock,
++  .iunlock = &iunlock,
++  .stati = &stati,
++  .readi = &readi,
++  .writei = &writei,
++  .dirlink = &dirlink,
++  .isdirempty = &isdirempty
++};
++*/
+ int nbitmap = FSSIZE/(BSIZE*8) + 1;
+ int ninodeblocks = NINODES / IPB + 1;
+ int nlog = LOGSIZE;
+@@ -73,7 +88,6 @@ main(int argc, char *argv[])
+   char buf[BSIZE];
+   struct dinode din;
+ 
+-
+   static_assert(sizeof(int) == 4, "Integers must be 4 bytes!");
+ 
+   if(argc < 2){
+@@ -155,6 +169,21 @@ main(int argc, char *argv[])
+     close(fd);
+   }
+ 
++  //create mnt
++  uint mntino;
++  mntino = ialloc(T_DIR);
++  bzero(&de , sizeof(de));
++  de.inum = xshort(mntino);
++  strncpy(de.name , "mnt" , DIRSIZ);
++  iappend(rootino , &de , sizeof(de));
++
++  bzero(&de , sizeof(de));
++  de.inum = xshort(mntino);
++  strncpy(de.name , "." , DIRSIZ);
++  iappend(rootino , &de , sizeof(de));
++
++  bzero(&de , sizeof(de));
++
+   // fix size of root inode dir
+   rinode(rootino, &din);
+   off = xint(din.size);
+diff --git a/mp.c b/mp.c
+index 79bb0ad..c9bedc4 100644
+--- a/mp.c
++++ b/mp.c
+@@ -10,6 +10,7 @@
+ #include "x86.h"
+ #include "mmu.h"
+ #include "proc.h"
++#include "defs1.h"
+ 
+ struct cpu cpus[NCPU];
+ int ncpu;
+diff --git a/pipe.c b/pipe.c
+index e9abe7f..3c46ad4 100644
+--- a/pipe.c
++++ b/pipe.c
+@@ -88,7 +88,7 @@ pipewrite(struct pipe *p, char *addr, int n)
+         return -1;
+       }
+       wakeup(&p->nread);
+-      sleep(&p->nwrite, &p->lock);  //DOC: pipewrite-sleep
++      xv6_sleep(&p->nwrite, &p->lock);  //DOC: pipewrite-sleep
+     }
+     p->data[p->nwrite++ % PIPESIZE] = addr[i];
+   }
+@@ -108,7 +108,7 @@ piperead(struct pipe *p, char *addr, int n)
+       release(&p->lock);
+       return -1;
+     }
+-    sleep(&p->nread, &p->lock); //DOC: piperead-sleep
++    xv6_sleep(&p->nread, &p->lock); //DOC: piperead-sleep
+   }
+   for(i = 0; i < n; i++){  //DOC: piperead-copy
+     if(p->nread == p->nwrite)
+diff --git a/proc.c b/proc.c
+index 806b1b1..5885df4 100644
+--- a/proc.c
++++ b/proc.c
+@@ -6,7 +6,9 @@
+ #include "x86.h"
+ #include "proc.h"
+ #include "spinlock.h"
+-
++#include "sleeplock.h"
++#include "defs1.h"
++#include "ext2fs.h"
+ struct {
+   struct spinlock lock;
+   struct proc proc[NPROC];
+@@ -38,10 +40,8 @@ struct cpu*
+ mycpu(void)
+ {
+   int apicid, i;
+-  
+   if(readeflags()&FL_IF)
+     panic("mycpu called with interrupts enabled\n");
+-  
+   apicid = lapicid();
+   // APIC IDs are not guaranteed to be contiguous. Maybe we should have
+   // a reverse map, or reserve a register to store &cpus[i].
+@@ -124,7 +124,6 @@ userinit(void)
+   extern char _binary_initcode_start[], _binary_initcode_size[];
+ 
+   p = allocproc();
+-  
+   initproc = p;
+   if((p->pgdir = setupkvm()) == 0)
+     panic("userinit: out of memory?");
+@@ -225,7 +224,7 @@ fork(void)
+ // An exited process remains in the zombie state
+ // until its parent calls wait() to find out it exited.
+ void
+-exit(void)
++xv6_exit(void)
+ {
+   struct proc *curproc = myproc();
+   struct proc *p;
+@@ -307,7 +306,7 @@ wait(void)
+     }
+ 
+     // Wait for children to exit.  (See wakeup1 call in proc_exit.)
+-    sleep(curproc, &ptable.lock);  //DOC: wait-sleep
++    xv6_sleep(curproc, &ptable.lock);  //DOC: wait-sleep
+   }
+ }
+ 
+@@ -325,7 +324,6 @@ scheduler(void)
+   struct proc *p;
+   struct cpu *c = mycpu();
+   c->proc = 0;
+-  
+   for(;;){
+     // Enable interrupts on this processor.
+     sti();
+@@ -405,8 +403,10 @@ forkret(void)
+     // of a regular process (e.g., they call sleep), and thus cannot
+     // be run from main().
+     first = 0;
++    //ext2_iinit(2);
+     iinit(ROOTDEV);
+     initlog(ROOTDEV);
++    ext2_iinit(2);
+   }
+ 
+   // Return to "caller", actually trapret (see allocproc).
+@@ -415,10 +415,9 @@ forkret(void)
+ // Atomically release lock and sleep on chan.
+ // Reacquires lock when awakened.
+ void
+-sleep(void *chan, struct spinlock *lk)
++xv6_sleep(void *chan, struct spinlock *lk)
+ {
+   struct proc *p = myproc();
+-  
+   if(p == 0)
+     panic("sleep");
+ 
+diff --git a/sleeplock.c b/sleeplock.c
+index e0750ea..948ffc0 100644
+--- a/sleeplock.c
++++ b/sleeplock.c
+@@ -24,7 +24,7 @@ acquiresleep(struct sleeplock *lk)
+ {
+   acquire(&lk->lk);
+   while (lk->locked) {
+-    sleep(lk, &lk->lk);
++    xv6_sleep(lk, &lk->lk);
+   }
+   lk->locked = 1;
+   lk->pid = myproc()->pid;
+diff --git a/stat.h b/stat.h
+index 8a80933..989c4c6 100644
+--- a/stat.h
++++ b/stat.h
+@@ -2,6 +2,10 @@
+ #define T_FILE 2   // File
+ #define T_DEV  3   // Device
+ 
++#define E_FILE 0x8000 //Regular files
++#define E_DIR 0x4000 //Directory
++#define E_DEV 0x6000 //Block device
++#define	E_SLINK	0xA000 //Symbolic Links
+ struct stat {
+   short type;  // Type of file
+   int dev;     // File system's disk device
+diff --git a/syscall.c b/syscall.c
+index ee85261..fbdffb8 100644
+--- a/syscall.c
++++ b/syscall.c
+@@ -129,7 +129,7 @@ static int (*syscalls[])(void) = {
+ };
+ 
+ void
+-syscall(void)
++xv6_syscall(void)
+ {
+   int num;
+   struct proc *curproc = myproc();
+diff --git a/sysfile.c b/sysfile.c
+index bfe61b7..8564001 100644
+--- a/sysfile.c
++++ b/sysfile.c
+@@ -15,6 +15,7 @@
+ #include "sleeplock.h"
+ #include "file.h"
+ #include "fcntl.h"
++#include "defs1.h"
+ 
+ // Fetch the nth word-sized system call argument as a file descriptor
+ // and return both the descriptor and the corresponding struct file.
+@@ -130,7 +131,7 @@ sys_link(void)
+     return -1;
+   }
+ 
+-  ilock(ip);
++  ip->iops->ilock(ip);
+   if(ip->type == T_DIR){
+     iunlockput(ip);
+     end_op();
+@@ -138,13 +139,13 @@ sys_link(void)
+   }
+ 
+   ip->nlink++;
+-  iupdate(ip);
+-  iunlock(ip);
++  ip->iops->iupdate(ip);
++  ip->iops->iunlock(ip);
+ 
+   if((dp = nameiparent(new, name)) == 0)
+     goto bad;
+-  ilock(dp);
+-  if(dp->dev != ip->dev || dirlink(dp, name, ip->inum) < 0){
++  dp->iops->ilock(dp);
++  if(dp->dev != ip->dev || dp->iops->dirlink(dp, name, ip->inum) < 0){
+     iunlockput(dp);
+     goto bad;
+   }
+@@ -156,23 +157,23 @@ sys_link(void)
+   return 0;
+ 
+ bad:
+-  ilock(ip);
++  ip->iops->ilock(ip);
+   ip->nlink--;
+-  iupdate(ip);
++  ip->iops->iupdate(ip);
+   iunlockput(ip);
+   end_op();
+   return -1;
+ }
+ 
+ // Is the directory dp empty except for "." and ".." ?
+-static int
++int
+ isdirempty(struct inode *dp)
+ {
+   int off;
+   struct dirent de;
+ 
+   for(off=2*sizeof(de); off<dp->size; off+=sizeof(de)){
+-    if(readi(dp, (char*)&de, off, sizeof(de)) != sizeof(de))
++    if(dp->iops->readi(dp, (char*)&de, off, sizeof(de)) != sizeof(de))
+       panic("isdirempty: readi");
+     if(de.inum != 0)
+       return 0;
+@@ -198,34 +199,34 @@ sys_unlink(void)
+     return -1;
+   }
+ 
+-  ilock(dp);
++  dp->iops->ilock(dp);
+ 
+   // Cannot unlink "." or "..".
+   if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0)
+     goto bad;
+ 
+-  if((ip = dirlookup(dp, name, &off)) == 0)
++  if((ip = dp->iops->dirlookup(dp, name, &off)) == 0)
+     goto bad;
+-  ilock(ip);
++  ip->iops->ilock(ip);
+ 
+   if(ip->nlink < 1)
+     panic("unlink: nlink < 1");
+-  if(ip->type == T_DIR && !isdirempty(ip)){
++  if(ip->type == T_DIR && !ip->iops->isdirempty(ip)){
+     iunlockput(ip);
+     goto bad;
+   }
+ 
+   memset(&de, 0, sizeof(de));
+-  if(writei(dp, (char*)&de, off, sizeof(de)) != sizeof(de))
++  if(ip->iops->writei(dp, (char*)&de, off, sizeof(de)) != sizeof(de))
+     panic("unlink: writei");
+   if(ip->type == T_DIR){
+     dp->nlink--;
+-    iupdate(dp);
++    dp->iops->iupdate(dp);
+   }
+   iunlockput(dp);
+ 
+   ip->nlink--;
+-  iupdate(ip);
++  ip->iops->iupdate(ip);
+   iunlockput(ip);
+ 
+   end_op();
+@@ -246,35 +247,35 @@ create(char *path, short type, short major, short minor)
+ 
+   if((dp = nameiparent(path, name)) == 0)
+     return 0;
+-  ilock(dp);
++  dp->iops->ilock(dp);
+ 
+-  if((ip = dirlookup(dp, name, 0)) != 0){
++  if((ip = dp->iops->dirlookup(dp, name, 0)) != 0){
+     iunlockput(dp);
+-    ilock(ip);
++    ip->iops->ilock(ip);
+     if(type == T_FILE && ip->type == T_FILE)
+       return ip;
+     iunlockput(ip);
+     return 0;
+   }
+ 
+-  if((ip = ialloc(dp->dev, type)) == 0)
++  if((ip = xv6_ialloc(dp->dev, type)) == 0)
+     panic("create: ialloc");
+ 
+-  ilock(ip);
++  ip->iops->ilock(ip);
+   ip->major = major;
+   ip->minor = minor;
+   ip->nlink = 1;
+-  iupdate(ip);
++  ip->iops->iupdate(ip);
+ 
+   if(type == T_DIR){  // Create . and .. entries.
+     dp->nlink++;  // for ".."
+-    iupdate(dp);
++    dp->iops->iupdate(dp);
+     // No ip->nlink++ for ".": avoid cyclic ref count.
+-    if(dirlink(ip, ".", ip->inum) < 0 || dirlink(ip, "..", dp->inum) < 0)
++    if(ip->iops->dirlink(ip, ".", ip->inum) < 0 || dirlink(ip, "..", dp->inum) < 0)
+       panic("create dots");
+   }
+ 
+-  if(dirlink(dp, name, ip->inum) < 0)
++  if(dp->iops->dirlink(dp, name, ip->inum) < 0)
+     panic("create: dirlink");
+ 
+   iunlockput(dp);
+@@ -306,7 +307,7 @@ sys_open(void)
+       end_op();
+       return -1;
+     }
+-    ilock(ip);
++    ip->iops->ilock(ip);
+     if(ip->type == T_DIR && omode != O_RDONLY){
+       iunlockput(ip);
+       end_op();
+@@ -321,7 +322,7 @@ sys_open(void)
+     end_op();
+     return -1;
+   }
+-  iunlock(ip);
++  ip->iops->iunlock(ip);
+   end_op();
+ 
+   f->type = FD_INODE;
+@@ -380,13 +381,13 @@ sys_chdir(void)
+     end_op();
+     return -1;
+   }
+-  ilock(ip);
++  ip->iops->ilock(ip);
+   if(ip->type != T_DIR){
+     iunlockput(ip);
+     end_op();
+     return -1;
+   }
+-  iunlock(ip);
++  ip->iops->iunlock(ip);
+   iput(curproc->cwd);
+   end_op();
+   curproc->cwd = ip;
+diff --git a/sysproc.c b/sysproc.c
+index 0686d29..cc4c446 100644
+--- a/sysproc.c
++++ b/sysproc.c
+@@ -16,7 +16,7 @@ sys_fork(void)
+ int
+ sys_exit(void)
+ {
+-  exit();
++  xv6_exit();
+   return 0;  // not reached
+ }
+ 
+@@ -71,7 +71,7 @@ sys_sleep(void)
+       release(&tickslock);
+       return -1;
+     }
+-    sleep(&ticks, &tickslock);
++    xv6_sleep(&ticks, &tickslock);
+   }
+   release(&tickslock);
+   return 0;
+diff --git a/trap.c b/trap.c
+index 41c66eb..0dcdb10 100644
+--- a/trap.c
++++ b/trap.c
+@@ -38,11 +38,11 @@ trap(struct trapframe *tf)
+ {
+   if(tf->trapno == T_SYSCALL){
+     if(myproc()->killed)
+-      exit();
++      xv6_exit();
+     myproc()->tf = tf;
+-    syscall();
++    xv6_syscall();
+     if(myproc()->killed)
+-      exit();
++      xv6_exit();
+     return;
+   }
+ 
+@@ -57,11 +57,13 @@ trap(struct trapframe *tf)
+     lapiceoi();
+     break;
+   case T_IRQ0 + IRQ_IDE:
+-    ideintr();
++    ideintr(0);
+     lapiceoi();
+     break;
+   case T_IRQ0 + IRQ_IDE+1:
+     // Bochs generates spurious IDE1 interrupts.
++    ideintr(1);
++    lapiceoi();
+     break;
+   case T_IRQ0 + IRQ_KBD:
+     kbdintr();
+@@ -98,7 +100,7 @@ trap(struct trapframe *tf)
+   // (If it is still executing in the kernel, let it keep running
+   // until it gets to the regular system call return.)
+   if(myproc() && myproc()->killed && (tf->cs&3) == DPL_USER)
+-    exit();
++    xv6_exit();
+ 
+   // Force process to give up CPU on clock tick.
+   // If interrupts were on while locks held, would need to check nlock.
+@@ -108,5 +110,6 @@ trap(struct trapframe *tf)
+ 
+   // Check if the process has been killed since we yielded
+   if(myproc() && myproc()->killed && (tf->cs&3) == DPL_USER)
+-    exit();
++    xv6_exit();
++
+ }
+diff --git a/types.h b/types.h
+index e4adf64..923dc62 100644
+--- a/types.h
++++ b/types.h
+@@ -2,3 +2,207 @@ typedef unsigned int   uint;
+ typedef unsigned short ushort;
+ typedef unsigned char  uchar;
+ typedef uint pde_t;
++
++/*
++ * If linux/types.h is already been included, assume it has defined
++ * everything we need.  (cross fingers)  Other header files may have
++ * also defined the types that we need.
++ */
++#if (!defined(_LINUX_TYPES_H) && !defined(_BLKID_TYPES_H) && \
++	!defined(_EXT2_TYPES_H))
++#define _EXT2_TYPES_H
++
++#define __S8_TYPEDEF __signed__ char
++#define __U8_TYPEDEF unsigned char
++#define __S16_TYPEDEF __signed__ short
++#define __U16_TYPEDEF unsigned short
++#define __S32_TYPEDEF __signed__ int
++#define __U32_TYPEDEF unsigned int
++#define __S64_TYPEDEF __signed__ long long
++#define __U64_TYPEDEF unsigned long long
++
++#ifndef HAVE___U8
++#define HAVE___U8
++#ifdef __U8_TYPEDEF
++typedef __U8_TYPEDEF __u8;
++#else
++typedef unsigned char __u8;
++#endif
++#endif /* HAVE___U8 */
++
++#ifndef HAVE___S8
++#define HAVE___S8
++#ifdef __S8_TYPEDEF
++typedef __S8_TYPEDEF __s8;
++#else
++typedef signed char __s8;
++#endif
++#endif /* HAVE___S8 */
++
++#ifndef HAVE___U16
++#define HAVE___U16
++#ifdef __U16_TYPEDEF
++typedef __U16_TYPEDEF __u16;
++#else
++#if (4 == 2)
++typedef	unsigned int	__u16;
++#else
++#if (2 == 2)
++typedef	unsigned short	__u16;
++#else
++#undef HAVE___U16
++  ?==error: undefined 16 bit type
++#endif /* SIZEOF_SHORT == 2 */
++#endif /* SIZEOF_INT == 2 */
++#endif /* __U16_TYPEDEF */
++#endif /* HAVE___U16 */
++
++#ifndef HAVE___S16
++#define HAVE___S16
++#ifdef __S16_TYPEDEF
++typedef __S16_TYPEDEF __s16;
++#else
++#if (4 == 2)
++typedef	int		__s16;
++#else
++#if (2 == 2)
++typedef	short		__s16;
++#else
++#undef HAVE___S16
++  ?==error: undefined 16 bit type
++#endif /* SIZEOF_SHORT == 2 */
++#endif /* SIZEOF_INT == 2 */
++#endif /* __S16_TYPEDEF */
++#endif /* HAVE___S16 */
++
++#ifndef HAVE___U32
++#define HAVE___U32
++#ifdef __U32_TYPEDEF
++typedef __U32_TYPEDEF __u32;
++#else
++#if (4 == 4)
++typedef	unsigned int	__u32;
++#else
++#if (8 == 4)
++typedef	unsigned long	__u32;
++#else
++#if (2 == 4)
++typedef	unsigned short	__u32;
++#else
++#undef HAVE___U32
++ ?== error: undefined 32 bit type
++#endif /* SIZEOF_SHORT == 4 */
++#endif /* SIZEOF_LONG == 4 */
++#endif /* SIZEOF_INT == 4 */
++#endif /* __U32_TYPEDEF */
++#endif /* HAVE___U32 */
++
++#ifndef HAVE___S32
++#define HAVE___S32
++#ifdef __S32_TYPEDEF
++typedef __S32_TYPEDEF __s32;
++#else
++#if (4 == 4)
++typedef	int		__s32;
++#else
++#if (8 == 4)
++typedef	long		__s32;
++#else
++#if (2 == 4)
++typedef	short		__s32;
++#else
++#undef HAVE___S32
++ ?== error: undefined 32 bit type
++#endif /* SIZEOF_SHORT == 4 */
++#endif /* SIZEOF_LONG == 4 */
++#endif /* SIZEOF_INT == 4 */
++#endif /* __S32_TYPEDEF */
++#endif /* HAVE___S32 */
++
++#ifndef HAVE___U64
++#define HAVE___U64
++#ifdef __U64_TYPEDEF
++typedef __U64_TYPEDEF __u64;
++#else
++#if (4 == 8)
++typedef unsigned int	__u64;
++#else
++#if (8 == 8)
++typedef unsigned long long	__u64;
++#else
++#if (8 == 8)
++typedef unsigned long	__u64;
++#else
++#undef HAVE___U64
++ ?== error: undefined 64 bit type
++#endif /* SIZEOF_LONG_LONG == 8 */
++#endif /* SIZEOF_LONG == 8 */
++#endif /* SIZEOF_INT == 8 */
++#endif /* __U64_TYPEDEF */
++#endif /* HAVE___U64 */
++
++#ifndef HAVE___S64
++#define HAVE___S64
++#ifdef __S64_TYPEDEF
++typedef __S64_TYPEDEF __s64;
++#else
++#if (4 == 8)
++typedef int		__s64;
++#else
++#if (8 == 8)
++#if defined(__GNUC__)
++typedef __signed__ long long	__s64;
++#else
++typedef signed long long	__s64;
++#endif /* __GNUC__ */
++#else
++#if (8 == 8)
++typedef long		__s64;
++#else
++#undef HAVE___S64
++ ?== error: undefined 64 bit type
++#endif /* SIZEOF_LONG_LONG == 8 */
++#endif /* SIZEOF_LONG == 8 */
++#endif /* SIZEOF_INT == 8 */
++#endif /* __S64_TYPEDEF */
++#endif /* HAVE___S64 */
++
++#undef __S8_TYPEDEF
++#undef __U8_TYPEDEF
++#undef __S16_TYPEDEF
++#undef __U16_TYPEDEF
++#undef __S32_TYPEDEF
++#undef __U32_TYPEDEF
++#undef __S64_TYPEDEF
++#undef __U64_TYPEDEF
++
++#endif /* _*_TYPES_H */
++
++/* endian checking stuff */
++#ifndef EXT2_ENDIAN_H_
++#define EXT2_ENDIAN_H_
++
++#ifdef __CHECKER__
++# ifndef __bitwise
++#  define __bitwise		__attribute__((bitwise))
++# endif
++#define __force			__attribute__((force))
++#else
++# ifndef __bitwise
++#  define __bitwise
++# endif
++#define __force
++#endif
++
++typedef __u16	__bitwise	__le16;
++typedef __u32	__bitwise	__le32;
++typedef __u64	__bitwise	__le64;
++typedef __u16	__bitwise	__be16;
++typedef __u32	__bitwise	__be32;
++typedef __u64	__bitwise	__be64;
++
++#endif /* EXT2_ENDIAN_H_ */
++
++/* These defines are needed for the public ext2fs.h header file */
++#define HAVE_SYS_TYPES_H 1
++#undef WORDS_BIGENDIAN
+diff --git a/vfs.c b/vfs.c
+new file mode 100644
+index 0000000..b12ee54
+--- /dev/null
++++ b/vfs.c
+@@ -0,0 +1,13 @@
++#include "types.h"
++#include "stat.h"
++#include "vfs.h"
++#include "defs.h"
++
++/*struct vfs_operations vfs_xv6 = {
++	.readsb = &readsb
++};*/
++
++void init_vfs(struct vfs_operations *vp){
++	vp->readsb = &readsb;
++	return;
++}
+diff --git a/vfs.h b/vfs.h
+new file mode 100644
+index 0000000..9da1478
+--- /dev/null
++++ b/vfs.h
+@@ -0,0 +1,18 @@
++extern struct superblock sb;
++
++struct vfs_operations {
++//  struct inode * (* getroot )( int , int );
++  void (*readsb)(int dev , struct superblock *sb);
++  //void struct inode * (* ialloc )( uint dev , short type );
++//  uint (* balloc )( uint dev );
++  //void (* bzero )( int dev , int bno );
++//  void (* bfree )( int dev , uint b );
++  //void (* brelse )( struct buf * b );
++//  void (* bwrite )( struct buf * b );
++  //struct buf *(* bread )( uint dev , uint blockno );
++//  int (* namecmp )( const char *s , const char * t );
++};
++
++
++void init_vfs(struct vfs_operations *vp);
++
+diff --git a/vm.c b/vm.c
+index 7134cff..994c232 100644
+--- a/vm.c
++++ b/vm.c
+@@ -6,6 +6,7 @@
+ #include "mmu.h"
+ #include "proc.h"
+ #include "elf.h"
++#include "defs1.h"
+ 
+ extern char data[];  // defined by kernel.ld
+ pde_t *kpgdir;  // for use in scheduler()
